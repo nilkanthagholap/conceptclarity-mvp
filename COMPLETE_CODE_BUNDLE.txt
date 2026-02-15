@@ -1,0 +1,928 @@
+# ConceptClarity MVP - Complete Code Bundle
+# All files needed for the full-stack application
+
+This file contains ALL the code you need. Copy each section to the specified file path.
+
+===============================================================================
+BACKEND FILES
+===============================================================================
+
+---FILE: backend/package.json---
+{
+  "name": "conceptclarity-backend",
+  "version": "1.0.0",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "nodemon src/server.js",
+    "init-db": "node init-db.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "cors": "^2.8.5",
+    "dotenv": "^16.3.1",
+    "jsonwebtoken": "^9.0.2",
+    "bcrypt": "^5.1.1",
+    "helmet": "^7.1.0",
+    "express-rate-limit": "^7.1.5",
+    "express-validator": "^7.0.1",
+    "@google-cloud/firestore": "^7.1.0",
+    "@anthropic-ai/sdk": "^0.14.0",
+    "nanoid": "^3.3.7",
+    "morgan": "^1.10.0"
+  },
+  "devDependencies": {
+    "nodemon": "^3.0.2"
+  }
+}
+
+---FILE: backend/.env.example---
+PORT=8080
+NODE_ENV=development
+JWT_SECRET=your-super-secret-jwt-key-change-in-production-min-32-chars
+CLAUDE_API_KEY=your-claude-api-key-here
+GOOGLE_CLOUD_PROJECT=your-project-id
+GOOGLE_APPLICATION_CREDENTIALS=./serviceAccountKey.json
+FRONTEND_URL=http://localhost:5173
+ADMIN_EMAIL=admin@conceptclarity.com
+ADMIN_PASSWORD=Admin123!
+
+---FILE: backend/src/config/firestore.js---
+const { Firestore } = require('@google-cloud/firestore');
+
+let db;
+
+const initializeFirestore = () => {
+  if (db) return db;
+  try {
+    db = new Firestore({
+      projectId: process.env.GOOGLE_CLOUD_PROJECT,
+      databaseId: '(default)',
+    });
+    console.log('✅ Firestore initialized');
+    return db;
+  } catch (error) {
+    console.error('❌ Firestore error:', error);
+    throw error;
+  }
+};
+
+const getDb = () => {
+  if (!db) return initializeFirestore();
+  return db;
+};
+
+const COLLECTIONS = {
+  USERS: 'users',
+  CURRICULUM: 'curriculum',
+  TESTS: 'tests',
+  RESPONSES: 'responses',
+  PROMPTS: 'prompts',
+  MISCONCEPTIONS: 'misconceptions'
+};
+
+module.exports = { initializeFirestore, getDb, COLLECTIONS };
+
+---FILE: backend/src/middleware/auth.js---
+const jwt = require('jsonwebtoken');
+
+const auth = (req, res, next) => {
+  try {
+    const token = req.header('Authorization')?.replace('Bearer ', '');
+    if (!token) return res.status(401).json({ error: 'No token' });
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    req.user = decoded;
+    next();
+  } catch (error) {
+    res.status(401).json({ error: 'Invalid token' });
+  }
+};
+
+const adminOnly = (req, res, next) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+  next();
+};
+
+const teacherOrAdmin = (req, res, next) => {
+  if (!['admin', 'teacher'].includes(req.user.role)) return res.status(403).json({ error: 'Access denied' });
+  next();
+};
+
+module.exports = { auth, adminOnly, teacherOrAdmin };
+
+---FILE: backend/src/middleware/validation.js---
+const { body, validationResult } = require('express-validator');
+
+const validate = (req, res, next) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+  next();
+};
+
+const validators = {
+  register: [
+    body('email').isEmail().normalizeEmail(),
+    body('password').isLength({ min: 8 }),
+    body('name').trim().notEmpty(),
+    validate
+  ],
+  login: [
+    body('email').isEmail().normalizeEmail(),
+    body('password').notEmpty(),
+    validate
+  ],
+  createTest: [
+    body('board').notEmpty(),
+    body('grade').isInt({ min: 1, max: 12 }),
+    body('subject').notEmpty(),
+    body('chapter').notEmpty(),
+    validate
+  ],
+  submitResponse: [
+    body('testId').notEmpty(),
+    body('studentName').trim().notEmpty(),
+    body('answers').isArray(),
+    validate
+  ]
+};
+
+module.exports = validators;
+
+---FILE: backend/src/services/claude.js---
+const Anthropic = require('@anthropic-ai/sdk');
+const anthropic = new Anthropic({ apiKey: process.env.CLAUDE_API_KEY });
+
+class ClaudeService {
+  async generateTest(curriculum, promptTemplate, numQuestions = 5) {
+    const systemPrompt = `You are an expert assessment creator. Generate diagnostic questions.
+Return ONLY valid JSON:
+{"questions": [{"id": "q1", "question": "text", "concepts": [], "expectedMisconceptions": []}]}`;
+
+    const userPrompt = `Generate ${numQuestions} questions for:
+Board: ${curriculum.board}, Grade: ${curriculum.grade}
+Subject: ${curriculum.subject}, Chapter: ${curriculum.chapter}
+Concepts: ${curriculum.coreConcepts?.join(', ')}
+Misconceptions: ${curriculum.commonMisconceptions?.join(', ')}
+Return JSON only.`;
+
+    const response = await anthropic.messages.create({
+      model: "claude-sonnet-4-20250514",
+      max_tokens: 2000,
+      system: systemPrompt,
+      messages: [{ role: "user", content: userPrompt }]
+    });
+
+    const content = response.content[0].text.replace(/```json\n?/g, '').replace(/```/g, '').trim();
+    return JSON.parse(content);
+  }
+
+  async analyzeResponse(question, studentAnswer, curriculum) {
+    const systemPrompt = `Analyze student reasoning. Return ONLY JSON:
+{"correctConcepts": [], "misconceptions": [], "missingConcepts": [], "reasoningQuality": "low|emerging|strong", "confidence": 0.8, "remediation": "text"}`;
+
+    const userPrompt = `Question: ${question}
+Answer: ${studentAnswer}
+Concepts: ${curriculum.coreConcepts?.join(', ')}
+Known Misconceptions: ${curriculum.commonMisconceptions?.join(', ')}
+Return JSON only.`;
+
+    const response = await anthropic.messages.create({
+      model: "claude-sonnet-4-20250514",
+      max_tokens: 1000,
+      system: systemPrompt,
+      messages: [{ role: "user", content: userPrompt }]
+    });
+
+    const content = response.content[0].text.replace(/```json\n?/g, '').replace(/```/g, '').trim();
+    return JSON.parse(content);
+  }
+
+  async generateRemediation(weakConcepts, misconceptions) {
+    const prompt = `Remediation for: ${weakConcepts.join(', ')} | ${misconceptions.join(', ')}
+Return JSON: {"suggestions": ["tip1", "tip2"]}`;
+
+    const response = await anthropic.messages.create({
+      model: "claude-sonnet-4-20250514",
+      max_tokens: 800,
+      messages: [{ role: "user", content: prompt }]
+    });
+
+    const content = response.content[0].text.replace(/```json\n?/g, '').replace(/```/g, '').trim();
+    return JSON.parse(content);
+  }
+}
+
+module.exports = new ClaudeService();
+
+---FILE: backend/src/routes/auth.js---
+const express = require('express');
+const bcrypt = require('bcrypt');
+const jwt = require('jsonwebtoken');
+const { getDb, COLLECTIONS } = require('../config/firestore');
+const validators = require('../middleware/validation');
+const { auth } = require('../middleware/auth');
+const router = express.Router();
+
+router.post('/register', validators.register, async (req, res) => {
+  try {
+    const { email, password, name } = req.body;
+    const db = getDb();
+    
+    const existing = await db.collection(COLLECTIONS.USERS).where('email', '==', email).limit(1).get();
+    if (!existing.empty) return res.status(400).json({ error: 'Email exists' });
+    
+    const hashedPassword = await bcrypt.hash(password, 10);
+    const userData = {
+      email, password: hashedPassword, name, role: 'teacher',
+      createdAt: new Date().toISOString(), active: true
+    };
+    
+    const userRef = await db.collection(COLLECTIONS.USERS).add(userData);
+    const token = jwt.sign({ userId: userRef.id, email, role: 'teacher' }, process.env.JWT_SECRET, { expiresIn: '7d' });
+    
+    res.status(201).json({ token, user: { id: userRef.id, email, name, role: 'teacher' } });
+  } catch (error) {
+    res.status(500).json({ error: 'Registration failed' });
+  }
+});
+
+router.post('/login', validators.login, async (req, res) => {
+  try {
+    const { email, password } = req.body;
+    const db = getDb();
+    
+    const snapshot = await db.collection(COLLECTIONS.USERS).where('email', '==', email).limit(1).get();
+    if (snapshot.empty) return res.status(401).json({ error: 'Invalid credentials' });
+    
+    const userDoc = snapshot.docs[0];
+    const user = userDoc.data();
+    
+    if (!user.active) return res.status(401).json({ error: 'Account inactive' });
+    
+    const validPassword = await bcrypt.compare(password, user.password);
+    if (!validPassword) return res.status(401).json({ error: 'Invalid credentials' });
+    
+    const token = jwt.sign({ userId: userDoc.id, email, role: user.role }, process.env.JWT_SECRET, { expiresIn: '7d' });
+    
+    res.json({ token, user: { id: userDoc.id, email, name: user.name, role: user.role } });
+  } catch (error) {
+    res.status(500).json({ error: 'Login failed' });
+  }
+});
+
+router.get('/me', auth, async (req, res) => {
+  try {
+    const db = getDb();
+    const userDoc = await db.collection(COLLECTIONS.USERS).doc(req.user.userId).get();
+    if (!userDoc.exists) return res.status(404).json({ error: 'User not found' });
+    
+    const userData = userDoc.data();
+    res.json({ id: userDoc.id, email: userData.email, name: userData.name, role: userData.role });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed' });
+  }
+});
+
+module.exports = router;
+
+---FILE: backend/src/routes/admin.js---
+const express = require('express');
+const { getDb, COLLECTIONS } = require('../config/firestore');
+const { auth, adminOnly } = require('../middleware/auth');
+const router = express.Router();
+
+router.use(auth, adminOnly);
+
+router.post('/curriculum', async (req, res) => {
+  try {
+    const { board, grade, subject, chapter, data } = req.body;
+    const db = getDb();
+    const id = `${board}-${grade}-${subject}-${chapter}`;
+    
+    await db.collection(COLLECTIONS.CURRICULUM).doc(id).set({
+      id, board, grade: parseInt(grade), subject, chapter, ...data,
+      updatedAt: new Date().toISOString()
+    });
+    
+    res.json({ message: 'Curriculum uploaded', id });
+  } catch (error) {
+    res.status(500).json({ error: 'Upload failed' });
+  }
+});
+
+router.get('/curriculum', async (req, res) => {
+  try {
+    const db = getDb();
+    const snapshot = await db.collection(COLLECTIONS.CURRICULUM).get();
+    const curriculum = [];
+    snapshot.forEach(doc => curriculum.push({ id: doc.id, ...doc.data() }));
+    res.json({ curriculum });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed' });
+  }
+});
+
+router.get('/teachers', async (req, res) => {
+  try {
+    const db = getDb();
+    const snapshot = await db.collection(COLLECTIONS.USERS).where('role', '==', 'teacher').get();
+    const teachers = [];
+    snapshot.forEach(doc => {
+      const data = doc.data();
+      teachers.push({ id: doc.id, email: data.email, name: data.name, createdAt: data.createdAt, active: data.active });
+    });
+    res.json({ teachers });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed' });
+  }
+});
+
+router.get('/stats', async (req, res) => {
+  try {
+    const db = getDb();
+    const [teachers, tests, responses, curriculum] = await Promise.all([
+      db.collection(COLLECTIONS.USERS).where('role', '==', 'teacher').get(),
+      db.collection(COLLECTIONS.TESTS).get(),
+      db.collection(COLLECTIONS.RESPONSES).get(),
+      db.collection(COLLECTIONS.CURRICULUM).get()
+    ]);
+    
+    res.json({
+      stats: {
+        totalTeachers: teachers.size,
+        totalTests: tests.size,
+        totalResponses: responses.size,
+        curriculumChapters: curriculum.size
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed' });
+  }
+});
+
+module.exports = router;
+
+---FILE: backend/src/routes/teacher.js---
+const express = require('express');
+const { nanoid } = require('nanoid');
+const { getDb, COLLECTIONS } = require('../config/firestore');
+const { auth, teacherOrAdmin } = require('../middleware/auth');
+const validators = require('../middleware/validation');
+const claudeService = require('../services/claude');
+const router = express.Router();
+
+router.use(auth, teacherOrAdmin);
+
+router.get('/curriculum', async (req, res) => {
+  try {
+    const db = getDb();
+    const snapshot = await db.collection(COLLECTIONS.CURRICULUM).get();
+    const curriculum = [];
+    snapshot.forEach(doc => {
+      const d = doc.data();
+      curriculum.push({ id: doc.id, board: d.board, grade: d.grade, subject: d.subject, chapter: d.chapter });
+    });
+    res.json({ curriculum });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed' });
+  }
+});
+
+router.post('/tests/generate', validators.createTest, async (req, res) => {
+  try {
+    const { board, grade, subject, chapter, numQuestions } = req.body;
+    const db = getDb();
+    
+    const curriculumId = `${board}-${grade}-${subject}-${chapter}`;
+    const curriculumDoc = await db.collection(COLLECTIONS.CURRICULUM).doc(curriculumId).get();
+    if (!curriculumDoc.exists) return res.status(404).json({ error: 'Curriculum not found' });
+    
+    const curriculum = curriculumDoc.data();
+    const generated = await claudeService.generateTest(curriculum, {}, numQuestions || 5);
+    
+    const testId = nanoid(10);
+    const shareableLink = `${process.env.FRONTEND_URL || 'http://localhost:5173'}/test/${testId}`;
+    
+    const testData = {
+      id: testId, teacherId: req.user.userId, board, grade: parseInt(grade), subject, chapter,
+      curriculum: curriculumId, questions: generated.questions, shareableLink,
+      createdAt: new Date().toISOString(), active: true
+    };
+    
+    await db.collection(COLLECTIONS.TESTS).doc(testId).set(testData);
+    
+    res.json({ message: 'Test generated', test: { id: testId, shareableLink, questions: generated.questions, board, grade, subject, chapter } });
+  } catch (error) {
+    res.status(500).json({ error: 'Generation failed', details: error.message });
+  }
+});
+
+router.get('/tests', async (req, res) => {
+  try {
+    const db = getDb();
+    const snapshot = await db.collection(COLLECTIONS.TESTS).where('teacherId', '==', req.user.userId).orderBy('createdAt', 'desc').get();
+    const tests = [];
+    snapshot.forEach(doc => {
+      const d = doc.data();
+      tests.push({
+        id: doc.id, board: d.board, grade: d.grade, subject: d.subject, chapter: d.chapter,
+        shareableLink: d.shareableLink, createdAt: d.createdAt, active: d.active,
+        questionCount: d.questions?.length || 0
+      });
+    });
+    res.json({ tests });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed' });
+  }
+});
+
+router.get('/tests/:testId/responses', async (req, res) => {
+  try {
+    const { testId } = req.params;
+    const db = getDb();
+    
+    const testDoc = await db.collection(COLLECTIONS.TESTS).doc(testId).get();
+    if (!testDoc.exists) return res.status(404).json({ error: 'Test not found' });
+    
+    const testData = testDoc.data();
+    if (testData.teacherId !== req.user.userId && req.user.role !== 'admin') {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+    
+    const snapshot = await db.collection(COLLECTIONS.RESPONSES).where('testId', '==', testId).orderBy('submittedAt', 'desc').get();
+    const responses = [];
+    snapshot.forEach(doc => responses.push({ id: doc.id, ...doc.data() }));
+    
+    res.json({ responses });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed' });
+  }
+});
+
+router.get('/tests/:testId/analytics', async (req, res) => {
+  try {
+    const { testId } = req.params;
+    const db = getDb();
+    
+    const testDoc = await db.collection(COLLECTIONS.TESTS).doc(testId).get();
+    if (!testDoc.exists) return res.status(404).json({ error: 'Test not found' });
+    
+    const testData = testDoc.data();
+    if (testData.teacherId !== req.user.userId && req.user.role !== 'admin') {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+    
+    const responsesSnapshot = await db.collection(COLLECTIONS.RESPONSES).where('testId', '==', testId).get();
+    
+    const analytics = {
+      totalResponses: responsesSnapshot.size,
+      conceptMastery: {},
+      misconceptionFrequency: {},
+      reasoningQualityDistribution: { low: 0, emerging: 0, strong: 0 },
+      averageConfidence: 0
+    };
+    
+    let totalConfidence = 0;
+    responsesSnapshot.forEach(doc => {
+      const response = doc.data();
+      if (response.analysis) {
+        response.analysis.forEach(a => {
+          if (a.reasoningQuality) analytics.reasoningQualityDistribution[a.reasoningQuality]++;
+          if (a.confidence) totalConfidence += a.confidence;
+          if (a.correctConcepts) a.correctConcepts.forEach(c => analytics.conceptMastery[c] = (analytics.conceptMastery[c] || 0) + 1);
+          if (a.misconceptions) a.misconceptions.forEach(m => analytics.misconceptionFrequency[m] = (analytics.misconceptionFrequency[m] || 0) + 1);
+        });
+      }
+    });
+    
+    const totalAnalyses = responsesSnapshot.size * (testData.questions?.length || 1);
+    analytics.averageConfidence = totalAnalyses > 0 ? totalConfidence / totalAnalyses : 0;
+    
+    res.json({ analytics });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed' });
+  }
+});
+
+module.exports = router;
+
+---FILE: backend/src/routes/student.js---
+const express = require('express');
+const { getDb, COLLECTIONS } = require('../config/firestore');
+const validators = require('../middleware/validation');
+const claudeService = require('../services/claude');
+const router = express.Router();
+
+router.get('/:testId', async (req, res) => {
+  try {
+    const { testId } = req.params;
+    const db = getDb();
+    
+    const testDoc = await db.collection(COLLECTIONS.TESTS).doc(testId).get();
+    if (!testDoc.exists) return res.status(404).json({ error: 'Test not found' });
+    
+    const testData = testDoc.data();
+    if (!testData.active) return res.status(403).json({ error: 'Test inactive' });
+    
+    res.json({
+      test: {
+        id: testDoc.id, board: testData.board, grade: testData.grade,
+        subject: testData.subject, chapter: testData.chapter,
+        questions: testData.questions.map(q => ({ id: q.id, question: q.question }))
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed' });
+  }
+});
+
+router.post('/:testId/submit', validators.submitResponse, async (req, res) => {
+  try {
+    const { testId } = req.params;
+    const { studentName, answers } = req.body;
+    const db = getDb();
+    
+    const testDoc = await db.collection(COLLECTIONS.TESTS).doc(testId).get();
+    if (!testDoc.exists) return res.status(404).json({ error: 'Test not found' });
+    
+    const testData = testDoc.data();
+    if (!testData.active) return res.status(403).json({ error: 'Test inactive' });
+    
+    const curriculumDoc = await db.collection(COLLECTIONS.CURRICULUM).doc(testData.curriculum).get();
+    const curriculum = curriculumDoc.exists ? curriculumDoc.data() : null;
+    
+    const analysis = [];
+    for (let i = 0; i < answers.length; i++) {
+      const answer = answers[i];
+      const question = testData.questions.find(q => q.id === answer.questionId);
+      
+      if (question && answer.answer && curriculum) {
+        try {
+          const result = await claudeService.analyzeResponse(question.question, answer.answer, curriculum);
+          analysis.push({ questionId: answer.questionId, ...result });
+        } catch (error) {
+          analysis.push({ questionId: answer.questionId, error: 'Analysis failed' });
+        }
+      }
+    }
+    
+    const responseData = {
+      testId, studentName, answers, analysis,
+      submittedAt: new Date().toISOString(),
+      curriculum: testData.curriculum, board: testData.board,
+      grade: testData.grade, subject: testData.subject, chapter: testData.chapter
+    };
+    
+    const responseRef = await db.collection(COLLECTIONS.RESPONSES).add(responseData);
+    
+    res.json({
+      message: 'Test submitted',
+      responseId: responseRef.id,
+      analysis: analysis.map(a => ({ questionId: a.questionId, reasoningQuality: a.reasoningQuality, feedback: a.remediation || 'Good effort!' }))
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Submit failed', details: error.message });
+  }
+});
+
+module.exports = router;
+
+---FILE: backend/src/server.js---
+require('dotenv').config();
+const express = require('express');
+const cors = require('cors');
+const helmet = require('helmet');
+const morgan = require('morgan');
+const rateLimit = require('express-rate-limit');
+const { initializeFirestore } = require('./config/firestore');
+
+const authRoutes = require('./routes/auth');
+const adminRoutes = require('./routes/admin');
+const teacherRoutes = require('./routes/teacher');
+const studentRoutes = require('./routes/student');
+
+const app = express();
+const PORT = process.env.PORT || 8080;
+
+app.use(helmet());
+app.use(cors({ origin: process.env.FRONTEND_URL || 'http://localhost:5173', credentials: true }));
+
+const limiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 100
+});
+app.use('/api/', limiter);
+
+app.use(express.json({ limit: '10mb' }));
+app.use(morgan('dev'));
+
+app.get('/health', (req, res) => {
+  res.json({ status: 'healthy', timestamp: new Date().toISOString() });
+});
+
+app.use('/api/auth', authRoutes);
+app.use('/api/admin', adminRoutes);
+app.use('/api/teacher', teacherRoutes);
+app.use('/api/test', studentRoutes);
+
+app.use((req, res) => res.status(404).json({ error: 'Not found' }));
+
+app.use((err, req, res, next) => {
+  console.error(err);
+  res.status(500).json({ error: 'Internal error' });
+});
+
+const startServer = async () => {
+  try {
+    await initializeFirestore();
+    console.log('✅ Firestore connected');
+    
+    app.listen(PORT, () => {
+      console.log(`🚀 Server running on port ${PORT}`);
+      console.log(`🌍 Environment: ${process.env.NODE_ENV || 'development'}`);
+    });
+  } catch (error) {
+    console.error('❌ Failed to start:', error);
+    process.exit(1);
+  }
+};
+
+startServer();
+
+module.exports = app;
+
+---FILE: backend/init-db.js---
+require('dotenv').config();
+const bcrypt = require('bcrypt');
+const { initializeFirestore, getDb, COLLECTIONS } = require('./src/config/firestore');
+
+async function initializeDatabase() {
+  console.log('Initializing database...');
+  const db = initializeFirestore();
+
+  const adminPassword = await bcrypt.hash(process.env.ADMIN_PASSWORD || 'Admin123!', 10);
+  await db.collection(COLLECTIONS.USERS).doc('admin').set({
+    email: process.env.ADMIN_EMAIL || 'admin@conceptclarity.com',
+    password: adminPassword,
+    name: 'Admin User',
+    role: 'admin',
+    createdAt: new Date().toISOString(),
+    active: true
+  });
+  console.log('✅ Admin user created');
+
+  const curriculumId = 'CBSE-8-Science-Photosynthesis';
+  await db.collection(COLLECTIONS.CURRICULUM).doc(curriculumId).set({
+    id: curriculumId,
+    board: 'CBSE',
+    grade: 8,
+    subject: 'Science',
+    chapter: 'Photosynthesis',
+    learningObjectives: [
+      'Explain the process of photosynthesis',
+      'Identify inputs and outputs',
+      'Understand role of chlorophyll'
+    ],
+    coreConcepts: [
+      'Sunlight provides ENERGY',
+      'Chlorophyll absorbs light',
+      'CO₂ + water = glucose + oxygen',
+      'Process in chloroplasts'
+    ],
+    commonMisconceptions: [
+      'Plants get food from soil',
+      'Sunlight is food',
+      'Photosynthesis = respiration'
+    ],
+    updatedAt: new Date().toISOString()
+  });
+  console.log('✅ Sample curriculum added');
+
+  await db.collection(COLLECTIONS.PROMPTS).add({
+    name: 'Default',
+    system: 'Expert assessment creator',
+    updatedAt: new Date().toISOString()
+  });
+  console.log('✅ Prompt added');
+
+  console.log('\n🎉 Done!');
+  console.log('Admin:', process.env.ADMIN_EMAIL || 'admin@conceptclarity.com');
+  console.log('Password:', process.env.ADMIN_PASSWORD || 'Admin123!');
+  process.exit(0);
+}
+
+initializeDatabase().catch(error => {
+  console.error('❌ Failed:', error);
+  process.exit(1);
+});
+
+===============================================================================
+FRONTEND FILES
+===============================================================================
+
+---FILE: frontend/package.json---
+{
+  "name": "conceptclarity-frontend",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "react-router-dom": "^6.21.0",
+    "axios": "^1.6.3"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.2.1",
+    "vite": "^5.0.8",
+    "autoprefixer": "^10.4.16",
+    "postcss": "^8.4.32",
+    "tailwindcss": "^3.4.0"
+  }
+}
+
+---FILE: frontend/vite.config.js---
+import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react'
+
+export default defineConfig({
+  plugins: [react()],
+  server: {
+    port: 5173,
+    proxy: {
+      '/api': {
+        target: 'http://localhost:8080',
+        changeOrigin: true,
+      }
+    }
+  }
+})
+
+---FILE: frontend/tailwind.config.js---
+export default {
+  content: ["./index.html", "./src/**/*.{js,jsx}"],
+  theme: {
+    extend: {
+      colors: {
+        primary: {
+          500: '#3b82f6',
+          600: '#2563eb',
+          700: '#1d4ed8',
+        }
+      }
+    },
+  },
+  plugins: [],
+}
+
+---FILE: frontend/postcss.config.js---
+export default {
+  plugins: {
+    tailwindcss: {},
+    autoprefixer: {},
+  },
+}
+
+---FILE: frontend/index.html---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ConceptClarity</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
+
+---FILE: frontend/src/main.jsx---
+import React from 'react'
+import ReactDOM from 'react-dom/client'
+import App from './App.jsx'
+import './index.css'
+
+ReactDOM.createRoot(document.getElementById('root')).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>,
+)
+
+---FILE: frontend/src/index.css---
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+---FILE: frontend/src/App.jsx---
+import React, { useState, useEffect } from 'react';
+import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import Login from './pages/Login';
+import AdminDashboard from './pages/AdminDashboard';
+import TeacherDashboard from './pages/TeacherDashboard';
+import StudentTest from './pages/StudentTest';
+import { getToken, getUser, removeToken } from './services/api';
+
+function PrivateRoute({ children, allowedRoles }) {
+  const token = getToken();
+  const user = getUser();
+
+  if (!token) return <Navigate to="/login" replace />;
+  if (allowedRoles && !allowedRoles.includes(user?.role)) return <Navigate to="/login" replace />;
+  return children;
+}
+
+function App() {
+  const [user, setUser] = useState(null);
+
+  useEffect(() => {
+    const storedUser = getUser();
+    if (storedUser) setUser(storedUser);
+  }, []);
+
+  const handleLogout = () => {
+    removeToken();
+    setUser(null);
+  };
+
+  return (
+    <BrowserRouter>
+      <Routes>
+        <Route path="/login" element={<Login onLogin={setUser} />} />
+        <Route path="/admin/*" element={<PrivateRoute allowedRoles={['admin']}><AdminDashboard user={user} onLogout={handleLogout} /></PrivateRoute>} />
+        <Route path="/teacher/*" element={<PrivateRoute allowedRoles={['teacher', 'admin']}><TeacherDashboard user={user} onLogout={handleLogout} /></PrivateRoute>} />
+        <Route path="/test/:testId" element={<StudentTest />} />
+        <Route path="/" element={<Navigate to="/login" replace />} />
+      </Routes>
+    </BrowserRouter>
+  );
+}
+
+export default App;
+
+---FILE: frontend/src/services/api.js---
+import axios from 'axios';
+
+const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8080/api';
+
+const api = axios.create({
+  baseURL: API_URL,
+  headers: { 'Content-Type': 'application/json' },
+});
+
+api.interceptors.request.use((config) => {
+  const token = getToken();
+  if (token) config.headers.Authorization = `Bearer ${token}`;
+  return config;
+});
+
+api.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    if (error.response?.status === 401) {
+      removeToken();
+      window.location.href = '/login';
+    }
+    return Promise.reject(error);
+  }
+);
+
+export const setToken = (token) => localStorage.setItem('token', token);
+export const getToken = () => localStorage.getItem('token');
+export const removeToken = () => { localStorage.removeItem('token'); localStorage.removeItem('user'); };
+export const setUser = (user) => localStorage.setItem('user', JSON.stringify(user));
+export const getUser = () => { const user = localStorage.getItem('user'); return user ? JSON.parse(user) : null; };
+
+export const authAPI = {
+  login: (email, password) => api.post('/auth/login', { email, password }),
+  register: (email, password, name) => api.post('/auth/register', { email, password, name }),
+  getMe: () => api.get('/auth/me'),
+};
+
+export const adminAPI = {
+  uploadCurriculum: (data) => api.post('/admin/curriculum', data),
+  getCurriculum: (params) => api.get('/admin/curriculum', { params }),
+  getTeachers: () => api.get('/admin/teachers'),
+  getStats: () => api.get('/admin/stats'),
+};
+
+export const teacherAPI = {
+  getCurriculum: (params) => api.get('/teacher/curriculum', { params }),
+  generateTest: (data) => api.post('/teacher/tests/generate', data),
+  getTests: () => api.get('/teacher/tests'),
+  getResponses: (testId) => api.get(`/teacher/tests/${testId}/responses`),
+  getAnalytics: (testId) => api.get(`/teacher/tests/${testId}/analytics`),
+};
+
+export const studentAPI = {
+  getTest: (testId) => axios.get(`${API_URL}/test/${testId}`),
+  submitTest: (testId, data) => axios.post(`${API_URL}/test/${testId}/submit`, data),
+};
+
+export default api;
+
+CONTINUE IN NEXT MESSAGE FOR REACT PAGES...
